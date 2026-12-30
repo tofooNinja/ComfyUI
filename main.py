@@ -19,6 +19,7 @@ import time
 from comfy.cli_args import enables_dynamic_vram
 from app import governance
 from app import product_tips
+from app.gpu_lock import GpuLock
 from app.logger import setup_logger
 console_log_level = get_console_log_level(args.verbose)
 file_log_outputs = get_file_log_outputs(args.verbose)
@@ -375,6 +376,25 @@ async def prompt_worker_loop(q, server_instance, asset_manager, e):
     changed = asyncio.Event()
     loop = asyncio.get_running_loop()
     q.on_change = lambda: loop.call_soon_threadsafe(changed.set)
+    gpu_lock = GpuLock.from_env()
+    gpu_wait = {"prompt_id": None, "cancelled": False}
+
+    def interrupt(prompt_id=None):
+        # A prompt that still waits for the GPU has no run yet that the executor could interrupt.
+        if gpu_wait["prompt_id"] is not None and prompt_id in (None, gpu_wait["prompt_id"]):
+            gpu_wait["cancelled"] = True
+        e.interrupt(prompt_id)
+
+    if gpu_lock is not None:
+        q.interrupt_prompt = interrupt
+
+    def acquire_gpu(prompt_id):
+        # Blocks this loop: without the GPU no other prompt of ours can be in flight.
+        gpu_wait.update(prompt_id=prompt_id, cancelled=False)
+        try:
+            return gpu_lock.acquire(lambda: gpu_wait["cancelled"])
+        finally:
+            gpu_wait["prompt_id"] = None
 
     async def run_prompt(item, item_id):
         execution_start_time = time.perf_counter()
@@ -387,7 +407,14 @@ async def prompt_worker_loop(q, server_instance, asset_manager, e):
             extra_data[k] = sensitive[k]
 
         try:
-            run = await e.execute_async(item[2], prompt_id, extra_data, item[4])
+            if gpu_lock is None or acquire_gpu(prompt_id):
+                run = await e.execute_async(item[2], prompt_id, extra_data, item[4])
+            else:
+                # Cancelled while another instance had the GPU: report it like any interrupt.
+                run = execution.PromptRun(prompt_id, extra_data.get("client_id"))
+                run.success = False
+                run.history_result = {"outputs": {}, "meta": {}}
+                e.add_message(run, "execution_interrupted", {"prompt_id": prompt_id, "node_id": None, "node_type": None, "executed": []}, broadcast=True)
 
             remove_sensitive = lambda prompt: prompt[:5] + prompt[6:]
             q.task_done(item_id,
@@ -423,6 +450,15 @@ async def prompt_worker_loop(q, server_instance, asset_manager, e):
                 running.remove(task)
                 need_gc = True
                 task.result()
+
+            # Before the next prompt of our own: they start back to back.
+            if gpu_lock is not None and gpu_lock.held and not running and gpu_lock.contended():
+                logging.info("Another ComfyUI instance wants the GPU: unloading models")
+                comfy.model_management.unload_all_models()
+                e.reset()
+                gc.collect()
+                comfy.model_management.soft_empty_cache()
+                gpu_lock.release()
 
             queue_item = None
             if len(running) < args.max_concurrent_workflows:
@@ -474,6 +510,8 @@ async def prompt_worker_loop(q, server_instance, asset_manager, e):
             timeout = 1000.0
             if need_gc:
                 timeout = max(gc_collect_interval - (current_time - last_gc_collect), 0.0)
+            if gpu_lock is not None and gpu_lock.held:
+                timeout = min(timeout, 1.0)  # look for a waiting instance while idle
             try:
                 await asyncio.wait_for(changed.wait(), timeout)
             except asyncio.TimeoutError:
