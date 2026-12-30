@@ -189,11 +189,31 @@ def load_safetensors(ckpt):
     return sd, header.get("__metadata__", {}),
 
 
+def _read_ahead(path, chunk=16 * 1024 * 1024):
+    """Pull a model file into the page cache in the background.
+
+    ROCm maps the mmapped file into the GPU page by page (svm_range_validate_and_map ->
+    filemap_fault), without read-ahead: 32 MB/s from a disk that does 1.4 GB/s, so a cold
+    20 GB model took 10 minutes. A plain sequential read next to it fixes that.
+    """
+    def run():
+        try:
+            buffer = bytearray(chunk)
+            with open(path, "rb", buffering=0) as f:
+                while f.readinto(buffer):
+                    pass
+        except OSError as e:
+            logging.warning("Read-ahead of %s failed: %s", path, e)
+
+    threading.Thread(target=run, name="model-read-ahead", daemon=True).start()
+
+
 def load_torch_file(ckpt, safe_load=False, device=None, return_metadata=False):
     if device is None:
         device = torch.device("cpu")
     metadata = None
     if ckpt.lower().endswith(".safetensors") or ckpt.lower().endswith(".sft"):
+        _read_ahead(ckpt)
         try:
             if comfy.memory_management.aimdo_enabled:
                 sd, metadata = load_safetensors(ckpt)
