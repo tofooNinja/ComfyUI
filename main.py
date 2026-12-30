@@ -339,6 +339,21 @@ def cuda_malloc_warning():
             logging.warning("\nWARNING: this card most likely does not support cuda-malloc, if you get \"CUDA error\" please run ComfyUI with: --disable-cuda-malloc\n")
 
 
+def read_ahead_gguf():
+    """The GGUF custom node maps its files itself: same slow page faults as in load_torch_file."""
+    try:
+        from gguf import GGUFReader
+    except ImportError:
+        return
+    init = GGUFReader.__init__
+
+    def init_with_read_ahead(self, path, *args, **kwargs):
+        comfy.utils._read_ahead(path)
+        init(self, path, *args, **kwargs)
+
+    GGUFReader.__init__ = init_with_read_ahead
+
+
 def prompt_worker(q, server_instance, asset_manager):
     cache_ram = 0
     cache_ram_inactive = 0
@@ -692,6 +707,7 @@ def start_comfyui(asyncio_loop=None):
         init_custom_nodes=(not args.disable_all_custom_nodes) or len(args.whitelist_custom_nodes) > 0,
         init_api_nodes=not args.disable_partner_nodes
     ))
+    read_ahead_gguf()
     disabled_nodes = governance.load_disabled_nodes(args.disabled_nodes_config) if args.disabled_nodes_config else set()
     governance.apply_disabled_nodes(disabled_nodes)
 
