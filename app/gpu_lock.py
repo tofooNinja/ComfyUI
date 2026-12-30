@@ -12,6 +12,7 @@ owner tests it with a non-blocking exclusive lock.
 import fcntl
 import logging
 import os
+import resource
 import time
 
 POLL_SECONDS = 0.25
@@ -29,7 +30,12 @@ class GpuLock:
     @classmethod
     def from_env(cls):
         path = os.environ.get("COMFY_GPU_LOCK")
-        return cls(path) if path else None
+        if not path:
+            return None
+        # A crashed process keeps the lock and its VRAM until its core dump is written:
+        # minutes for a process full of model weights, and the other instance waits.
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+        return cls(path)
 
     @staticmethod
     def _try(fd: int) -> bool:
