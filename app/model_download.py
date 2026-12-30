@@ -20,8 +20,9 @@ import aiohttp
 from aiohttp import web
 
 import folder_paths
+from comfy_api.feature_flags import set_server_feature
 
-ALLOWED_HOSTS = frozenset({"huggingface.co", "civitai.com"})
+ALLOWED_HOSTS = frozenset({"huggingface.co", "civitai.com", "civitai.red"})
 # Folders under folder_paths that are not model directories.
 FOLDER_BLACKLIST = frozenset({"custom_nodes", "configs", "datasets"})
 CHUNK_SIZE = 1024 * 1024
@@ -74,6 +75,9 @@ class ModelDownloadManager:
         self.active_paths: set[str] = set()
 
     def add_routes(self, routes):
+        # Tells our frontend to download missing models through the server.
+        set_server_feature("server_model_download", True)
+
         @routes.post("/models/download")
         async def start_download(request):
             try:
