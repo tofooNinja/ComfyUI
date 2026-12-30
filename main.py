@@ -18,6 +18,7 @@ import folder_paths
 import time
 from comfy.cli_args import enables_dynamic_vram
 from app import governance
+from app.gpu_lock import GpuLock
 from app.logger import setup_logger
 console_log_level = get_console_log_level(args.verbose)
 file_log_outputs = get_file_log_outputs(args.verbose)
@@ -352,12 +353,15 @@ def prompt_worker(q, server_instance, asset_manager):
     need_gc = False
     gc_collect_interval = 10.0
     background_scan_paused = False
+    gpu_lock = GpuLock.from_env()
 
     while True:
         try:
             timeout = 1000.0
             if need_gc:
                 timeout = max(gc_collect_interval - (current_time - last_gc_collect), 0.0)
+            if gpu_lock is not None and gpu_lock.held:
+                timeout = min(timeout, 1.0)  # look for a waiting instance while idle
 
             queue_item = q.get(timeout=timeout)
             if queue_item is not None:
@@ -374,7 +378,21 @@ def prompt_worker(q, server_instance, asset_manager):
 
                 asset_manager.pause_background_scan()
                 background_scan_paused = True
-                e.execute(item[2], prompt_id, extra_data, item[4])
+
+                have_gpu = True
+                if gpu_lock is not None:
+                    comfy.model_management.interrupt_current_processing(False)
+                    have_gpu = gpu_lock.acquire(comfy.model_management.processing_interrupted)
+                if have_gpu:
+                    e.execute(item[2], prompt_id, extra_data, item[4])
+                else:
+                    # Cancelled while another instance had the GPU: report it like any interrupt.
+                    comfy.model_management.interrupt_current_processing(False)
+                    server_instance.client_id = extra_data.get("client_id")
+                    e.success = False
+                    e.status_messages = []
+                    e.history_result = {"outputs": {}, "meta": {}}
+                    e.add_message("execution_interrupted", {"prompt_id": prompt_id, "node_id": None, "node_type": None, "executed": []}, broadcast=True)
 
                 need_gc = True
 
@@ -404,6 +422,14 @@ def prompt_worker(q, server_instance, asset_manager):
 
             flags = q.get_flags()
             free_memory = flags.get("free_memory", False)
+
+            if gpu_lock is not None and gpu_lock.held and gpu_lock.contended():
+                logging.info("Another ComfyUI instance wants the GPU: unloading models")
+                comfy.model_management.unload_all_models()
+                e.reset()
+                gc.collect()
+                comfy.model_management.soft_empty_cache()
+                gpu_lock.release()
 
             if flags.get("unload_models", free_memory):
                 comfy.model_management.unload_all_models()
