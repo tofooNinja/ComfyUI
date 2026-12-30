@@ -21,6 +21,7 @@ import torch
 import math
 import struct
 import ctypes
+import mmap
 import os
 import comfy.memory_management
 import comfy.storage
@@ -206,6 +207,38 @@ def _read_ahead(path, chunk=16 * 1024 * 1024):
             logging.warning("Read-ahead of %s failed: %s", path, e)
 
     threading.Thread(target=run, name="model-read-ahead", daemon=True).start()
+
+
+def _madvise():
+    try:
+        return ctypes.CDLL(None, use_errno=True).madvise
+    except (AttributeError, OSError, TypeError):  # not Linux
+        return None
+
+
+def read_ahead_weights(module, step=128 * 1024):
+    """Same as _read_ahead, for weights that are still mapped from an open file (GGUF, the
+    legacy loader): their pages can be dropped between two runs, and nothing reopens the file.
+
+    MADV_WILLNEED on memory that is not file-backed does no harm. The kernel caps what one
+    call reads (to the device's I/O size), hence the small steps.
+    """
+    madvise = _madvise()
+    if madvise is None:
+        return None
+    ranges = [(p.data_ptr(), p.numel() * p.element_size()) for p in module.parameters() if p.device.type == "cpu"]
+    ranges = [(start, size) for start, size in ranges if start and size >= step]
+    if not ranges:
+        return None
+
+    def run():
+        for start, size in ranges:
+            for address in range(start - start % mmap.PAGESIZE, start + size, step):
+                madvise(ctypes.c_void_p(address), ctypes.c_size_t(min(step, start + size - address)), 3)  # MADV_WILLNEED
+
+    thread = threading.Thread(target=run, name="weights-read-ahead", daemon=True)
+    thread.start()
+    return thread
 
 
 def load_torch_file(ckpt, safe_load=False, device=None, return_metadata=False):
