@@ -3,6 +3,10 @@
 POST   /models/download            {url, folder, filename, overwrite?} -> {task_id, ...}
 GET    /models/download            list of all tasks (this process only)
 GET    /models/download/{task_id}  task status: created|running|completed|failed
+GET    /models/sha256              ?folder=&filename= -> {sha256}, computed once per file
+
+A download may carry "sha256": a file with another checksum is not installed.
+HF_TOKEN and CIVITAI_TOKEN from the environment are sent to their own hosts only.
 
 Files are streamed to ``<folder path>/<filename>.part`` and renamed on success.
 Only https downloads from an allowlist of model hosts are accepted; the target
@@ -11,6 +15,7 @@ extension the folder accepts.
 """
 
 import asyncio
+import hashlib
 import logging
 import os
 import uuid
@@ -26,6 +31,7 @@ ALLOWED_HOSTS = frozenset({"huggingface.co", "civitai.com", "civitai.red"})
 # Folders under folder_paths that are not model directories.
 FOLDER_BLACKLIST = frozenset({"custom_nodes", "configs", "datasets"})
 CHUNK_SIZE = 1024 * 1024
+TOKEN_ENV = {"huggingface.co": "HF_TOKEN", "civitai.com": "CIVITAI_TOKEN", "civitai.red": "CIVITAI_TOKEN"}
 
 
 class ModelDownloadError(ValueError):
@@ -69,8 +75,19 @@ def validate_download_request(url: str, folder: str, filename: str) -> str:
     return destination
 
 
+def file_sha256(path: str) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        while chunk := f.read(16 * CHUNK_SIZE):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 class ModelDownloadManager:
     def __init__(self) -> None:
+        # (path, size, mtime_ns) -> sha256; one file is hashed at a time
+        self.hashes: dict[tuple, str] = {}
+        self.hash_lock = asyncio.Lock()
         self.tasks: dict[str, dict] = {}
         self.active_paths: set[str] = set()
 
@@ -91,6 +108,9 @@ class ModelDownloadManager:
             folder = body.get("folder")
             filename = body.get("filename")
             overwrite = body.get("overwrite", False) is True
+            sha256 = body.get("sha256")
+            if sha256 is not None and not isinstance(sha256, str):
+                return web.json_response({"error": "sha256 must be a string"}, status=400)
             try:
                 destination = validate_download_request(url, folder, filename)
             except ModelDownloadError as e:
@@ -112,6 +132,8 @@ class ModelDownloadManager:
                 "total": None,
                 "progress": 0.0,
                 "error": None,
+                "expected_sha256": sha256.lower() if sha256 else None,
+                "sha256": None,
             }
             self.tasks[task_id] = task
             self.active_paths.add(destination)
@@ -129,15 +151,34 @@ class ModelDownloadManager:
                 return web.json_response({"error": "unknown task"}, status=404)
             return web.json_response(task)
 
+        @routes.get("/models/sha256")
+        async def model_sha256(request):
+            folder = request.query.get("folder", "")
+            filename = request.query.get("filename", "")
+            if folder in FOLDER_BLACKLIST or folder not in folder_paths.folder_names_and_paths:
+                return web.json_response({"error": f"unknown model folder: {folder}"}, status=400)
+            path = folder_paths.get_full_path(folder, filename)
+            if path is None:
+                return web.json_response({"error": "no such file"}, status=404)
+            async with self.hash_lock:
+                stat = os.stat(path)
+                key = (path, stat.st_size, stat.st_mtime_ns)
+                if key not in self.hashes:
+                    self.hashes[key] = await asyncio.to_thread(file_sha256, path)
+            return web.json_response({"folder": folder, "filename": filename, "size": stat.st_size,
+                                      "sha256": self.hashes[key]})
+
     async def _download(self, task: dict, destination: str) -> None:
         part_path = destination + ".part"
         headers = {}
-        hf_token = os.environ.get("HF_TOKEN")
-        if hf_token and urlparse(task["url"]).hostname.lower() == "huggingface.co":
-            headers["Authorization"] = f"Bearer {hf_token}"
+        # aiohttp drops this header when the host redirects to its storage server
+        token = os.environ.get(TOKEN_ENV.get(urlparse(task["url"]).hostname.lower(), ""))
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
 
         task["status"] = "running"
         logging.info("Downloading model %s -> %s", task["url"], destination)
+        digest = hashlib.sha256()
         try:
             os.makedirs(os.path.dirname(destination), exist_ok=True)
             timeout = aiohttp.ClientTimeout(total=None, sock_connect=30, sock_read=120)
@@ -150,9 +191,13 @@ class ModelDownloadManager:
                     with open(part_path, "wb") as f:
                         async for chunk in resp.content.iter_chunked(CHUNK_SIZE):
                             f.write(chunk)
+                            digest.update(chunk)
                             task["downloaded"] += len(chunk)
                             if task["total"]:
                                 task["progress"] = min(task["downloaded"] / task["total"], 1.0)
+            task["sha256"] = digest.hexdigest()
+            if task["expected_sha256"] not in (None, task["sha256"]):
+                raise ModelDownloadError(f"checksum is {task['sha256']}, expected {task['expected_sha256']}")
             os.replace(part_path, destination)
             task["progress"] = 1.0
             task["status"] = "completed"
